@@ -3,7 +3,7 @@
 from django.urls import path
 
 from loans.views import CreateLoan, CalculateLoan, ViewLoan, loanList, createInvestment, expectedReturn, myInvestment, \
-    checkRepaymentBorrower, loanRepayment, checkRefundStatus
+    checkRepaymentBorrower, loanRepayment, checkRefundStatus, AILoanSearch
 
 urlpatterns = [
     path('loan/create-loan/', CreateLoan.as_view(), name='Create-loan'),
@@ -16,5 +16,6 @@ urlpatterns = [
     path('loan/check-repayment/', checkRepaymentBorrower.as_view(), name='view-check-history'),
     path('loan/loan-repayment/', loanRepayment.as_view(), name='view-check-history'),
     path('loan/payment-status/', checkRefundStatus.as_view(), name='view-check-history'),
+    path('loan/ai-search/', AILoanSearch.as_view(), name='ai-loan-search'),
 
 ]

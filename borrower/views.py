@@ -1,121 +1,97 @@
+import logging
+from datetime import datetime, time
 
-import pdfplumber
-from django.shortcuts import render
-import io
+from django.utils import timezone
+from rest_framework import generics
+from rest_framework import status
 
-from borrower.credit_utils import load_and_preprocess_data, calculate_risk_score
 from borrower.models import Borrower, CreditScoreHistory
 from borrower.serializer import CreditScoreHistorySerializer, BorrowerSerializer
+from borrower.statement_analysis import StatementError, analyze_statement
 from enhancefund.Constant import REQUIRED_CREATE_BORROWER_FIELD
 from enhancefund.postvalidators import BaseValidator
-from enhancefund.rolebasedauth import BaseInvestorView, BaseBorrowerView
-from rest_framework import generics
-
-from enhancefund.utils import enhance_response, create_payment_link_for_customer, check_Add_fund_status, format_details
-from investor.models import InvestorBalance
-from investor.serializers import PaymentHistorySerializer, TransactionSerializer, InvestorBalanceSerializer
-from loans.models import PaymentHistory, Transaction
+from enhancefund.rolebasedauth import BaseBorrowerView
+from enhancefund.utils import enhance_response
 from users.models import User
-from rest_framework import status
-from decimal import Decimal
+
+logger = logging.getLogger(__name__)
+
+MAX_STATEMENT_BYTES = 10 * 1024 * 1024
 
 
-class CreditStatementAnalysis(BaseBorrowerView,BaseValidator,generics.GenericAPIView):
+def _aware(day):
+    return timezone.make_aware(datetime.combine(day, time.min)) if day else None
+
+
+class CreditStatementAnalysis(BaseBorrowerView, BaseValidator, generics.GenericAPIView):
+    """Upload a bank statement PDF -> AI analysis -> explainable risk score."""
+
     def post(self, request, *args, **kwargs):
+        file = request.FILES.get('file')
+        if file is None or file.name == '':
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST, message="No file is selected")
+        if not file.name.lower().endswith('.pdf'):
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST, message="Invalid file type")
+        if file.size > MAX_STATEMENT_BYTES:
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST, message="File is larger than 10MB")
 
-        if 'file' not in request.FILES:
-            return enhance_response(
-                data={},
-                status=status.HTTP_400_BAD_REQUEST,
-                message="No file is selected"
-            )
+        pdf_bytes = file.read()
+        if not pdf_bytes:
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST, message="Uploaded file is empty")
 
-        file = request.FILES['file']
-        if file.name == '':
-            return enhance_response(
-                data={},
-                status=status.HTTP_400_BAD_REQUEST,
-                message="No selected file"
-            )
-
-        if not file.name.endswith('.pdf'):
-            return enhance_response(
-                data={},
-                status=status.HTTP_400_BAD_REQUEST,
-                message="Invalid file type"
-            )
+        user = request.user
+        borrower = Borrower.objects.filter(user=user).first()
+        if borrower is None:
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST,
+                                    message="Please create your borrower profile first")
 
         try:
-            # Read the PDF content into memory
-            file_contents = file.read()
-            if len(file_contents) == 0:
-                return enhance_response(
-                    data={},
-                    status=status.HTTP_400_BAD_REQUEST,
-                    message="Uploaded file is empty"
-                )
+            result = analyze_statement(pdf_bytes, declared_annual_income=borrower.annual_income, user=user)
+        except StatementError as exc:
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST, message=str(exc))
+        except Exception:
+            logger.exception("Statement analysis failed")
+            return enhance_response(data={}, status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                                    message="Error processing file, please try again")
 
-            file_like_object = io.BytesIO(file_contents)
+        metrics = result["metrics"]
+        statement = result["statement"]
+        stored_metrics = {k: v for k, v in metrics.items() if k not in ("start_date", "end_date")}
 
-            # Check if the PDF file has pages
-            with pdfplumber.open(file_like_object) as pdf:
-                if len(pdf.pages) == 0:
-                    return enhance_response(
-                        data={},
-                        status=status.HTTP_400_BAD_REQUEST,
-                        message="PDF file has no pages"
-                    )
+        history = CreditScoreHistory.objects.create(
+            borrower=borrower,
+            risk_score=result["risk_score"],
+            risk_tier=result["risk_tier"],
+            average_transaction=metrics["average_transaction"],
+            credit_utilization=metrics["credit_utilization"],
+            payment_consistency=metrics["payment_consistency"],
+            statement_start_date=_aware(metrics["start_date"]),
+            statement_end_date=_aware(metrics["end_date"]),
+            bank_name=statement.get("bank_name"),
+            analysis_source=statement.get("source"),
+            verified_monthly_income=metrics["verified_monthly_income"],
+            declared_monthly_income=metrics["declared_monthly_income"],
+            income_mismatch_ratio=metrics["income_mismatch_ratio"],
+            debt_to_income=metrics["debt_to_income"],
+            monthly_debt_payments=metrics["monthly_debt_payments"],
+            nsf_count=metrics["nsf_count"],
+            gambling_share=metrics["gambling_share"],
+            balance_buffer_months=metrics["balance_buffer_months"],
+            risk_factors=result["risk_factors"],
+            strengths=result["strengths"],
+            flags=result["flags"],
+            metrics=stored_metrics,
+            ai_explanation=result["ai_explanation"],
+            needs_review=result["needs_review"],
+        )
 
-            file_like_object.seek(0)
-            # Process the file
-            features, statement_start_date, statement_end_date = load_and_preprocess_data(file_like_object)
+        user.checklist = ['CREDIT_STATEMENT']
+        user.save()
 
-            risk_score = calculate_risk_score(features)
-            # insert into db credit history
-            user = request.user
-            user_id = User.objects.get(email=user.email)
-            borrower_id = Borrower.objects.get(user=user)
-
-
-            flattened_details = {key: list(inner_dict.values())[0] for key, inner_dict in features.to_dict().items()}
-
-            keys_to_remove = ['large_purchase_frequency', 'recurring_transactions','transaction_frequency','total_spending']
-            for key in keys_to_remove:
-                flattened_details.pop(key, None)  # or use del details[key]
-
-            flattened_details['statement_start_date']=statement_start_date.strftime('%Y-%m-%d')
-            flattened_details['statement_end_date']=statement_end_date.strftime('%Y-%m-%d')
-            flattened_details['risk_score']=risk_score
-            # Add the transformed details back to the data
-            print(flattened_details)
-            # if user_credit_history is None:
-            serializer = CreditScoreHistorySerializer(data=flattened_details,context={"borrower": borrower_id})
-            if serializer.is_valid():
-                serializer.save()
-                user.checklist = ['CREDIT_STATEMENT']  # Add 'BANK_ACCOUNT' to the user's checklist
-                user.save()  # Ensure changes to user checklist are saved
-                return enhance_response(
-                    data=serializer.data,
-                    status=status.HTTP_200_OK,
-                    message="Successfully processed file"
-                )
-            else:
-                print(serializer.errors)
-                return enhance_response(
-                    data={},
-                    status=status.HTTP_400_BAD_REQUEST,
-                    message="Unable to proceed file"
-                    )
-
-
-
-
-        except Exception as e:
-            return enhance_response(
-                data={},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                message=f"Error processing file: {str(e)}"
-            )
+        data = CreditScoreHistorySerializer(history).data
+        data["risk_label"] = result["risk_label"]
+        data["metrics"] = stored_metrics
+        return enhance_response(data=data, status=status.HTTP_200_OK, message="Successfully processed file")
 
 class CreateBorrower(BaseBorrowerView, BaseValidator, generics.CreateAPIView):
     def post(self, request, *args, **kwargs):

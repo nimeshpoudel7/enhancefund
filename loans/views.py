@@ -14,6 +14,7 @@ from enhancefund.rolebasedauth import BaseBorrowerView, BaseInvestorView
 from enhancefund.utils import enhance_response, create_payment_link_for_customer, check_Add_fund_status
 from investor.models import InvestorBalance
 from investor.serializers import TransactionSerializer, PaymentHistorySerializer
+from loans import pricing
 from loans.models import LoanApplication, Loan, LoanRepaymentSchedule, Investment, PaymentHistory, Transaction
 from loans.serializers import LoanSerializer, SchedulerSerializer, InvestmentSerializer, EmiSerializer
 from users.models import User
@@ -93,8 +94,7 @@ class CreateLoan(BaseBorrowerView, BaseValidator, generics.CreateAPIView):
                                     message="You have previous loan which is not closed")
 
         payment_frequency = request.data.get("payment_frequency")
-        print(request.data,"aaa")
-        interest_rate = self.calculate_interest_rate(payment_frequency)
+        interest_rate = pricing.interest_rate(payment_frequency, pricing.latest_tier(borrowerDetails))
         amount = float(request.data.get("amount"))
         term_months = int(request.data.get("term_months"))
         total_payable = self.calculate_total_payable(amount, interest_rate, term_months)
@@ -193,8 +193,10 @@ class CalculateLoan(BaseBorrowerView, BaseValidator, generics.RetrieveAPIView):
                 message="Invalid payment_frequency. Must be 'monthly', '3_monthly', or 'one_time'"
             )
 
-        # Calculate loan details
-        interest_rate = self.calculate_interest_rate(payment_frequency)
+        # Calculate loan details (rate depends on the borrower's risk tier)
+        borrower = Borrower.objects.filter(user=request.user).first()
+        risk_tier = pricing.latest_tier(borrower)
+        interest_rate = pricing.interest_rate(payment_frequency, risk_tier)
         total_payable = self.calculate_total_payable(amount, interest_rate, term_months)
         total_interest = float(total_payable - amount)
         number_of_payments = self.calculate_number_of_payments(term_months, payment_frequency)
@@ -208,6 +210,8 @@ class CalculateLoan(BaseBorrowerView, BaseValidator, generics.RetrieveAPIView):
             "term_months": term_months,
             "payment_frequency": payment_frequency,
             "interest_rate": interest_rate,
+            "risk_tier": risk_tier or pricing.UNRATED_TIER,
+            "risk_tier_is_estimated": risk_tier is None,
             "total_payable": float(total_payable),
             "total_interest": round(total_interest, 2),
             "number_of_payments": number_of_payments,
@@ -280,78 +284,57 @@ class ViewLoan(BaseBorrowerView, BaseValidator, generics.RetrieveAPIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
+def annotated_loans():
+    """Loans with borrower, latest-first credit history, funded amount and latest risk tier."""
+    credit_score_prefetch = Prefetch(
+        'borrower__creditscorehistory_set',
+        queryset=CreditScoreHistory.objects.order_by('-date_recorded')
+    )
+    decimal_field = models.DecimalField(max_digits=10, decimal_places=2)
+    latest_history = CreditScoreHistory.objects.filter(borrower=OuterRef('borrower')).order_by('-date_recorded')
+    return Loan.objects.select_related('borrower').prefetch_related(credit_score_prefetch).annotate(
+        funded_amount=Coalesce(
+            Subquery(
+                Investment.objects.filter(loan=OuterRef('pk')).values('loan')
+                .annotate(total=Sum('amount')).values('total')[:1],
+                output_field=decimal_field
+            ),
+            Value(0),
+            output_field=decimal_field
+        ),
+        latest_risk_tier=Subquery(latest_history.values('risk_tier')[:1]),
+        latest_risk_score=Subquery(latest_history.values('risk_score')[:1]),
+    )
+
+
+def serialize_loans(loans):
+    """Same shape the frontend already uses for loan cards."""
+    loan_data = []
+    for loan in loans:
+        borrower = loan.borrower
+        loan_dict = LoanSerializer(loan).data
+        funded_amount = float(loan.funded_amount or 0)
+        loan_dict['credit_score_history'] = CreditScoreHistorySerializer(
+            borrower.creditscorehistory_set.all(), many=True).data
+        loan_dict['borrower'] = BorrowerSerializer(borrower).data
+        loan_dict['funded_amount'] = funded_amount
+        loan_dict['remaining_amount'] = float(loan.amount) - funded_amount
+        loan_dict['risk_tier'] = getattr(loan, 'latest_risk_tier', None)
+        loan_data.append(loan_dict)
+    return loan_data
+
+
 class loanList(BaseValidator, generics.ListAPIView):
-    # loan fulfil false and also remain amount
     queryset = Loan.objects.all()
     serializer_class = LoanSerializer
 
     def get(self, request, *args, **kwargs):
         try:
-            # Optimize queries using select_related, prefetch_related, and annotations
-            # Prefetch credit score history for all borrowers in one query
-            credit_score_prefetch = Prefetch(
-                'borrower__creditscorehistory_set',
-                queryset=CreditScoreHistory.objects.all()
-            )
-            
-            # Retrieve all loans with optimized queries
-            # Using select_related for borrower to avoid N+1 queries
-            # Using prefetch_related for credit_score_history to load all at once
-            # Using annotation with Subquery to calculate funded_amount in the database
-            loans = Loan.objects.select_related('borrower').prefetch_related(
-                credit_score_prefetch
-            ).annotate(
-                funded_amount=Coalesce(
-                    Subquery(
-                        Investment.objects.filter(
-                            loan=OuterRef('pk')
-                        ).values('loan').annotate(
-                            total=Sum('amount')
-                        ).values('total')[:1],
-                        output_field=models.DecimalField(max_digits=10, decimal_places=2)
-                    ),
-                    Value(0),
-                    output_field=models.DecimalField(max_digits=10, decimal_places=2)
-                )
-            )
-            
-            # Convert to list to evaluate queryset once
-            loans_list = list(loans)
-            
-            # If no loans exist, return a 404 response
+            loans_list = list(annotated_loans())
             if not loans_list:
-                return enhance_response(
-                    data={},
-                    message="No loans found",
-                    status=status.HTTP_404_NOT_FOUND
-                )
-
-            # Serialize the list of loans
-            loan_data = []
-
-            for loan in loans_list:
-                borrower = loan.borrower
-                borrower_data = BorrowerSerializer(borrower).data
-                
-                # Get prefetched credit score history (already loaded, no additional query)
-                credit_score_history = borrower.creditscorehistory_set.all()
-                credit_score_history_data = CreditScoreHistorySerializer(credit_score_history, many=True).data
-
-                serializer = self.get_serializer(loan)
-                loan_dict = serializer.data
-                
-                # Use annotated funded_amount (already calculated in the query)
-                funded_amount = float(loan.funded_amount or 0)
-                remaining_amount = float(loan.amount) - funded_amount
-                
-                loan_dict['credit_score_history'] = credit_score_history_data
-                loan_dict['borrower'] = borrower_data
-                loan_dict['funded_amount'] = funded_amount
-                loan_dict['remaining_amount'] = remaining_amount
-                loan_data.append(loan_dict)
-
+                return enhance_response(data={}, message="No loans found", status=status.HTTP_404_NOT_FOUND)
             return enhance_response(
-                data=loan_data,
+                data=serialize_loans(loans_list),
                 message="Loans retrieved successfully",
                 status=status.HTTP_200_OK
             )
@@ -950,3 +933,27 @@ class checkRefundStatus(BaseBorrowerView,BaseValidator,generics.RetrieveAPIView)
                     status=status.HTTP_400_BAD_REQUEST
 
                 )
+
+class AILoanSearch(BaseInvestorView, generics.GenericAPIView):
+    """POST {"query": "low risk loans under 12 months above 10%"} -> matching loans."""
+
+    def post(self, request, *args, **kwargs):
+        from loans.ai_search import apply_filters, interpret_query
+
+        query = str(request.data.get("query") or "").strip()
+        if not query:
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST, message="Please type what you are looking for")
+        if len(query) > 300:
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST, message="Search is too long (max 300 characters)")
+
+        filters, summary, source = interpret_query(query)
+        if filters is None:
+            return enhance_response(data={"filters": None, "summary": summary, "loans": [], "count": 0},
+                                    status=status.HTTP_200_OK, message=summary)
+
+        loans = serialize_loans(list(apply_filters(annotated_loans(), filters)))
+        return enhance_response(
+            data={"filters": filters, "summary": summary, "source": source, "count": len(loans), "loans": loans},
+            status=status.HTTP_200_OK,
+            message=f"Found {len(loans)} loan(s)",
+        )

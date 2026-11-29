@@ -112,3 +112,21 @@ class NotificationUnreadCountView(BaseAuthenticatedView, BaseValidator, generics
         )
 
 
+
+
+class AssistantChatView(BaseAuthenticatedView, generics.GenericAPIView):
+    """POST {"message": "...", "history": [{"role": "user"|"assistant", "content": "..."}]}"""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        from .ai_assistant import MAX_MESSAGE_CHARS, answer
+
+        message = str(request.data.get("message") or "").strip()
+        if not message:
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST, message="Please type a question")
+        if len(message) > MAX_MESSAGE_CHARS:
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST,
+                                    message=f"Question is too long (max {MAX_MESSAGE_CHARS} characters)")
+        history = request.data.get("history") if isinstance(request.data.get("history"), list) else []
+        reply, source = answer(request.user, message, history)
+        return enhance_response(data={"reply": reply, "source": source}, status=status.HTTP_200_OK, message="ok")

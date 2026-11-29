@@ -30,6 +30,11 @@ class CreateUserAPI(generics.CreateAPIView, BaseValidator):
         if validation_errors:
             return enhance_response(data=validation_errors,status=status.HTTP_400_BAD_REQUEST,message="User creation eror")
 
+        # Public sign-up is for borrowers and investors only; staff accounts are created by an admin.
+        if request.data.get("role") not in ("borrower", "investor"):
+            return enhance_response(data={}, status=status.HTTP_400_BAD_REQUEST,
+                                    message="Please choose borrower or investor")
+
         serializer = UserSerializer(data=request.data)
 
         if serializer.is_valid():
