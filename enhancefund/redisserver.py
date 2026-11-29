@@ -1,11 +1,19 @@
-from django.http import JsonResponse
+import os
+
 import redis
+from dotenv import load_dotenv
 
+load_dotenv()
 
+# Credentials come from .env (REDIS_HOST, REDIS_PORT, REDIS_USERNAME, REDIS_PASSWORD) - never hardcode them.
 r = redis.Redis(
-  host='redis-10113.c261.us-east-1-4.ec2.redns.redis-cloud.com',
-  port=10113,
-  password='C0KQIcfAM9S1EhvjHxQXbdspfn1xKzLO')
+    host=os.getenv('REDIS_HOST', 'localhost'),
+    port=int(os.getenv('REDIS_PORT', '6379')),
+    decode_responses=True,
+    username=os.getenv('REDIS_USERNAME') or None,
+    password=os.getenv('REDIS_PASSWORD') or None,
+)
+
 def set_cache_value(key, value, timeout=60*15):
     """
     Set a value in the Redis cache.

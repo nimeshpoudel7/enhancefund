@@ -22,6 +22,7 @@ urlpatterns = [
      path('api/', include('users.urls')),
     path('api/', include('investor.urls')),
     path('api/', include('borrower.urls')),
-    path('api/', include('loans.urls'))
+    path('api/', include('loans.urls')),
+    path('api/', include('staff.urls')),
 
 ]

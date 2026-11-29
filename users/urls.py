@@ -4,7 +4,7 @@ from django.urls import path
 
 from .auth.Identity.view import IdentityVerification, VerificationStatus
 from .auth.view import CreateUserAPI, UserDetailsAPI, UserLoginAPI, CreateUserAddress, CrerateBankAccountDetails, ForgotPasswordAPI, ResetPasswordAPI
-from .views import NotificationListView, NotificationDetailView, MarkAllNotificationsReadView, NotificationUnreadCountView
+from .views import AssistantChatView, NotificationListView, NotificationDetailView, MarkAllNotificationsReadView, NotificationUnreadCountView
 
 urlpatterns = [
     path('auth/user-details/', UserDetailsAPI.as_view(), name='user-details'),
@@ -17,6 +17,8 @@ urlpatterns = [
     path('auth/forgot-password/', ForgotPasswordAPI.as_view(), name='forgot-password'),
     path('auth/reset-password/', ResetPasswordAPI.as_view(), name='reset-password'),
     
+    path('assistant/chat/', AssistantChatView.as_view(), name='assistant-chat'),
+
     # Notification endpoints
     path('notifications/', NotificationListView.as_view(), name='notification-list'),
     path('notifications/unread-count/', NotificationUnreadCountView.as_view(), name='notification-unread-count'),
