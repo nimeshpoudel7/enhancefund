@@ -183,6 +183,7 @@ DEBUG = os.getenv('DEBUG', 'True') == 'True'
 # Allowed hosts
 ALLOWED_HOSTS = [
     'enhancefund.onrender.com',  # Replace with your Render app URL
+    'enhancefund-production.up.railway.app',
     'localhost',  # Add any other domains you may use
     '127.0.0.1',
     'enhancefund.netlify.app'
@@ -195,6 +196,7 @@ CORS_ALLOWED_ORIGINS = [
     'http://192.168.2.172:5173',
     'https://enhancefund.netlify.app',
     'https://enhancefund.onrender.com',  # Replace with your Render app URL
+    'https://enhancefund-production.up.railway.app',
 ]
 CORS_ALLOW_HEADERS = [
     "content-type",
