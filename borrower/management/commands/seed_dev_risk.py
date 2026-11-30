@@ -102,7 +102,7 @@ def seeded_fields(rng, borrower):
         "strengths": strengths,
         "flags": flags,
         "metrics": metrics,
-        "ai_explanation": "[Dev sample] " + sa.template_explanation(metrics, score, tier, factors, strengths),
+        "ai_explanation": sa.template_explanation(metrics, score, tier, factors, strengths),
         "needs_review": bool(flags) or tier == "E",
     }
 
